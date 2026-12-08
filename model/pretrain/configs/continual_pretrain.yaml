@@ -1,0 +1,94 @@
+# HEART LIPID CONTINUAL pretraining -- parameter record for
+# scripts/continual_pretrain_heart-h200.sh.
+#
+# The SLURM script does NOT read this file (its parameter block is written out
+# in the LUMI style); tests/test_continual_scripts.py checks that both agree.
+#
+# Scientific values are LUMI-lab model/pretrain/continual_pretrain.sh @ 611e02b
+# (lr 2e-5, warmup 1000, 200k updates, loss weights 0.5/1/5, contrastive 10,
+# data weights general 0.5 / lipid 1.0, validation and checkpoints every 1000
+# updates). Resource values are the proven HEART H200 configuration from
+# scripts/pretrain_heart-h200.sh (1 H200, 16 CPUs, 200G, batch 448,
+# update-freq 1, 4 DataLoader workers, fp16), never LUMI's A100 settings.
+#
+# Never launched automatically. The continual stage needs an explicit general
+# checkpoint and the lipid LMDB splits:
+#   HEART_CONFIRM_CONTINUAL=1 \
+#   HEART_GENERAL_CHECKPOINT=<runs/h200/full/.../checkpoint_best.pt> \
+#   HEART_LIPID_SPLITS=<lipid lmdb dir>/splits.json \
+#   sbatch --export=ALL scripts/continual_pretrain_heart-h200.sh
+
+launcher:
+  run_name: heart-lipid-continual-v1
+  script: scripts/continual_pretrain_heart-h200.sh
+  data_path: /project/yli4/ypan/UniMolReference/ligand_data/ligands
+  output_root: /project/yli4/ypan/runs/h200
+  run_subdir: continual     # runs/h200/continual/<run_name>; never runs/h200/full/*
+  n_gpu: 1                  # >1 uses torchrun (untested on CMRI)
+  run_dir_mode: fixed       # resubmission resumes the continual stage
+  stop_margin_minutes: 30
+  min_gpu_mem_gb: 120       # H200
+  min_free_gb: 50
+  early_checkpoint_updates: 1000   # new run: checkpoint + in-job resume at 1000 (0 = off)
+  requires_confirmation: true
+  requires_general_checkpoint: true
+  requires_lipid_splits: true
+  slurm: {partition: gpu, gres: "gpu:h200:1", cpus_per_task: 16, mem: 200G, time: "2-00:00:00", signal: "B:USR1@1800"}
+
+unicore:
+  task: unimol_contrastive_continual
+  loss: unimol_contrastive
+  arch: unimol_contrastive_base
+  train-subset: train
+  valid-subset: valid
+  dict-name: dict.txt       # the pretrained vocabulary, read from data_path
+  mode: train
+  num-workers: 4            # H200 default (proven by the general H200 runs)
+  data-buffer-size: 20
+  ddp-backend: c10d
+  encoder-attention-heads: 64
+  max-atoms: 256
+  # LUMI continual objective weights (continual_pretrain.sh)
+  masked-token-loss: 0.5
+  masked-coord-loss: 1
+  masked-dist-loss: 5
+  x-norm-loss: 0.01
+  delta-pair-repr-norm-loss: 0.01
+  contrastive-loss: 10.0
+  contrastive-view-mode: independent   # HEART P3; LUMI's mixed task gives identical views
+  invalid-smiles-policy: skip-2d       # HEART P6
+  max-invalid-smiles-fraction: 0.01    # HEART P6
+  mask-prob: 0.15
+  only-polar: 0
+  noise-type: uniform
+  noise: 1.0
+  # LUMI continual mixture (fractions of each dataset per epoch, NOT a batch ratio)
+  general-data-weight: 0.5
+  lipid-data-weight: 1.0
+  require-equal-coordinate-slots: true   # hard fail on a general/lipid 2D-policy mismatch (review P1)
+  max-open-lmdb-envs: 64                 # per-process LRU bound on open LMDB envs (v2 review P0)
+  # LUMI continual optimisation schedule
+  optimizer: adam
+  adam-betas: "(0.9, 0.99)"
+  adam-eps: 1.0e-6
+  clip-norm: 1.0
+  weight-decay: 1.0e-4
+  lr-scheduler: polynomial_decay
+  lr: 2.0e-5
+  warmup-updates: 1000
+  total-num-update: 200000
+  max-update: 200000
+  update-freq: 1
+  seed: 1
+  batch-size: 448           # proven HEART H200 micro-batch
+  batch-size-valid: 448
+  fp16: true
+  fp16-init-scale: 4
+  fp16-scale-window: 256
+  log-interval: 100
+  log-format: simple
+  validate-interval-updates: 1000
+  max-valid-steps: null     # validate on the whole mixed valid split
+  save-interval-updates: 1000
+  keep-interval-updates: 10 # + checkpoint_last.pt + checkpoint_best.pt
+  no-epoch-checkpoints: true

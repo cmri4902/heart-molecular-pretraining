@@ -1,0 +1,190 @@
+# =============================================================================
+# HEART v2 -- the ONE authoritative configuration for NEW lipid-library and
+# continual-pretraining jobs (read by model/pretrain/heart_v2 and bin/heart).
+#
+# Scope: lipid library stages 01-05 and general+lipid continual pretraining.
+# It does NOT supply General Pretraining launcher parameters;
+# the completed General Pretraining script remains scientifically unchanged,
+# although its deployment paths and Slurm headers were migrated explicitly.
+# See docs/GENERAL_BASELINE_INTEGRITY.md.
+#
+# Precedence (highest first):
+#   1. `bin/heart ... --set key.path=value` (recorded in the submission log)
+#   2. HEART_V2_CONFIG=<other yaml> (a whole alternative file)
+#   3. this file
+# Job scripts never invent resources: bin/heart renders every sbatch flag from
+# the `slurm` profiles below; the #SBATCH headers in the job scripts are copies
+# that tests/integration/test_v2_slurm.py proves identical, and each job checks
+# its real allocation (SLURM_CPUS_PER_TASK, memory, GRES) against the profile
+# at start-up and refuses to run on a mismatch.
+# =============================================================================
+version: 1
+
+paths:
+  # Base of the CMRI CODE tree (remains on Home; not a data root).
+  base: /home/ypan/heart_liver/model_train
+  # Active production Home checkout. Keep the legacy repo_v2 key for bin/heart API
+  # compatibility; the DIRECTORY itself no longer has a -v2 suffix.
+  repo_v2: /home/ypan/heart_liver/model_train/heart-molecular-pretraining
+  # Legacy repo_general key: the old separate checkout was removed.
+  # General science is contained here and its historical checkpoint remains in Project.
+  repo_general: /home/ypan/heart_liver/model_train/heart-molecular-pretraining
+  # READ-ONLY general ligand data (train.lmdb, valid.lmdb, dict.txt) on Project.
+  general_data: /project/yli4/ypan/UniMolReference/ligand_data/ligands
+  # READ-ONLY completed H200 general checkpoint (1,000,000 updates).
+  general_checkpoint: /project/yli4/ypan/runs/h200/full/heart-h200-b448-v1/checkpoint_best.pt
+  # Pinned Uni-Core source (installed in heart_gpu).
+  unicore_src: /home/ypan/heart_liver/model_train/third_party/Uni-Core
+  # Project lipid root (existing Stage 01-04 shards; DO NOT regenerate).
+  # Original Stage 05 QC still FAILED; readiness must be handled separately.
+  lipid_root: /project/yli4/ypan/lipid_library
+  lipid_input: /project/yli4/ypan/lipid_library/input/LUMI_virtual_library_training_lipidLike.xlsx
+  # Pilot/smoke libraries always use their own root (never the production one).
+  lipid_pilot_root: /project/yli4/ypan/lipid_library/pilot_v2
+  # Shared Project run root: <continual_output_root>/{smoke,full,continual,slurm}/.
+  continual_output_root: /project/yli4/ypan/runs/h200
+
+environment:
+  conda_env: /home/ypan/.conda/envs/heart_gpu
+  conda_module: miniconda3/py311_24.1.2
+  conda_sh: /mnt/software/miniconda3/py311_24.1.2/etc/profile.d/conda.sh
+  unicore_commit: ace6fae1c8479a9751f2bb1e1d6e4047427bc134
+
+library:
+  # Ugi-4CR space: 64 amines x 61 isocyanides (B62 excluded) x 64 aldehydes x 61 acids
+  expected_combinations: 15241216
+  chunk_size: 50000            # stage 02 chunk (receipts are keyed by it: never change for a running library)
+  enum_array_size: 64          # stage 02 stride (= --array=0-63)
+  records_per_shard: 5000      # stage 03b/04 shard size (locked per output dir)
+  stage04_stride: 1000         # historical shard->task stride, kept for resubmit lists and the array mode
+  store_2d: 0                  # audited general ligand policy: 10 stored 3D slots, 2D added at training time
+  n_3d: 10
+  max_try: 15
+  max_iterations: 4000
+  seed_start: 0
+  max_atoms: 256
+  only_polar: 0
+  stage04_workers: 250         # RDKit worker processes in the single stage-04 allocation (benchmark 64/128/250 later)
+  stage04_deadline_margin_min: 45   # stop starting new shards this close to the SLURM time limit
+  stage04_bytes_per_record_assumed: 26000   # disk preflight until a shard has been measured
+  stage04_min_free_disk_factor: 1.15
+  stage05_workers: 16          # hash verification / record validation processes in stage 05
+  valid_fraction: 0.002
+  split_seed: 1
+  validate_sample_per_shard: 500
+  general_policy_sample: 256   # records per general split read by the mandatory pre-stage-04 slot-policy check
+  # Stage-05 production-quality criteria (docs/LIBRARY_QUALITY_CRITERIA.md). A production library
+  # (not smoke) gets NO library_ready.json when any limit is exceeded. Rates are per input row /
+  # accepted record / stored 3D slot. Changing a limit is a recorded scientific decision.
+  quality:
+    max_skipped_fraction: 0.02             # skipped molecules / stage-04 input rows (all reasons)
+    max_unsupported_atom_records: 0        # records skipped for atoms outside the general dict.txt
+    max_records_with_2d_fill_fraction: 0.05  # accepted records with >= 1 2D fill-in slot
+    max_2d_fill_slot_fraction: 0.01        # 2D fill-in slots / all stored slots
+    max_validation_problems: 0
+    min_validation_records_per_shard: 500  # sampled validation depth (or every record of smaller shards)
+    require_full_fallback_audit: true      # every validated record cross-checked against records.csv.gz
+    max_enumeration_failure_fraction: 0.05 # Ugi-4CR combinations without a product
+
+continual:
+  run_name: heart-lipid-continual-v1
+  smoke_run_name: heart-lipid-continual-smoke
+  smoke_updates: 200
+  max_steps: 200000
+  lr: 2.0e-5
+  warmup_updates: 1000
+  weight_decay: 1.0e-4
+  general_data_weight: 0.5     # fraction of the general data sampled per epoch (NOT a per-batch ratio)
+  lipid_data_weight: 1.0
+  batch_size: 448
+  update_freq: 1
+  num_workers: 4
+  n_gpu: 1
+  max_open_lmdb_envs: 64       # per-process LRU bound; "auto" = all lipid shards if ulimit -n allows
+  # A production submission needs a FULL sha256 verification of every lipid shard (stage 05 does one;
+  # `bin/heart library --verify-full --submit` repeats it) not older than this, PLUS a quick
+  # integrity check (size, mtime, sampled blocks of every shard) at submission and at job start.
+  full_verify_max_age_days: 14
+
+benchmark:
+  # `bin/heart bench` (stage-04 CPU scaling; isolated directories under paths.lipid_pilot_root)
+  workers: [64, 128, 250]
+  molecules: 15000             # per run; refused above 100000 (never production-scale)
+  records_per_shard: 20        # 750 shards: >= 3 waves even at 250 workers
+  time: "06:00:00"
+
+slurm:
+  # Every profile is rendered to sbatch flags by heart_v2.slurm.render().
+  defaults:
+    partition: gpu
+    nodes: 1
+    ntasks: 1
+  profiles:
+    lipid_01:
+      script: model/pretrain/scripts/lipid_library/01_building_blocks.sh
+      job_name: lipid-01-bb
+      cpus_per_task: 1
+      mem: 4G
+      time: "00:30:00"
+    lipid_02:
+      script: model/pretrain/scripts/lipid_library/02_enumerate_array.sh
+      job_name: lipid-02-enum
+      cpus_per_task: 1
+      mem: 4G
+      time: "04:00:00"
+      array: "0-63"
+    lipid_03:
+      script: model/pretrain/scripts/lipid_library/03_dedup.sh
+      job_name: lipid-03-dedup
+      cpus_per_task: 1
+      mem: 16G
+      time: "06:00:00"
+    lipid_03b:
+      script: model/pretrain/scripts/lipid_library/03b_partition.sh
+      job_name: lipid-03b-part
+      cpus_per_task: 1
+      mem: 8G
+      time: "12:00:00"
+    lipid_04:
+      # CPU-bound RDKit work. The H200 GRES only selects the high-core H200 node;
+      # RDKit gets no CUDA acceleration. 250 = SLURM logical CPUs, not physical cores.
+      script: model/pretrain/scripts/lipid_library/04_conformers_pool.sh
+      job_name: lipid-04-pool
+      cpus_per_task: 250
+      mem: 500G
+      time: "2-00:00:00"
+      gres: gpu:h200:1
+      nodelist: cmri-gpu04
+      signal: "B:USR1@2700"
+    lipid_05:
+      script: model/pretrain/scripts/lipid_library/05_finalize.sh
+      job_name: lipid-05-final
+      cpus_per_task: 16
+      mem: 64G
+      time: "12:00:00"
+    continual:
+      script: model/pretrain/scripts/continual_pretrain_heart-h200.sh
+      job_name: heart-h200-continual
+      cpus_per_task: 16
+      mem: 200G
+      time: "2-00:00:00"
+      gres: gpu:h200:1
+      signal: "B:USR1@1800"
+      ntasks: null              # the proven general H200 header uses --ntasks-per-node=1
+      ntasks_per_node: 1
+    lipid_verify:
+      # Optional re-verification job: full sha256 of every shard vs manifest.json (~0.4 TB).
+      script: model/pretrain/scripts/lipid_library/06_verify_library.sh
+      job_name: lipid-06-verify
+      cpus_per_task: 16
+      mem: 32G
+      time: "12:00:00"
+    lipid_04_array:
+      # Optional fallback (1 CPU per array task, any CPU node). Not the default;
+      # never run it at the same time as lipid_04 on the same output (locked).
+      script: model/pretrain/scripts/lipid_library/04_conformers_array.sh
+      job_name: lipid-04-conf
+      cpus_per_task: 1
+      mem: 8G
+      time: "1-00:00:00"
+      array: "0-999%200"

@@ -1,0 +1,97 @@
+# local environments / caches
+.venv_heart_cpu/
+.venv*/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+# never commit data, checkpoints or run outputs
+*.lmdb
+*.lmdb-lock
+*.pt
+*.pth
+*.tar.gz
+logs/
+heart_training_runs/
+tsb/
+third_party/
+# runs/: SLURM logs, smoke/full run directories, env-fix logs. Only the empty
+# runs/slurm/ directory is tracked so that it exists before the first sbatch.
+runs/*
+!runs/slurm/
+runs/slurm/*
+!runs/slurm/.gitkeep
+# secrets
+.env
+*.token
+# v2: private source sheets and generated library data never go into Git
+*.xlsx
+*.xls
+/lipid_library/
+
+runs/
+**/runs/
+**/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.lmdb
+*.lmdb-lock
+*.zst
+*.zip
+*.tar.gz
+*.log
+*.out
+*.err
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.env
+.env.*
+*.pem
+*.key
+
+# Generated figures and documents
+summary_figures/
+*.png
+*.svg
+*.jpg
+*.jpeg
+*.pdf
+*.docx
+
+# Jupyter notebooks - merge separately later
+*.ipynb
+.ipynb_checkpoints/
+
+# Training outputs and datasets
+runs/
+*.pt
+*.pth
+*.ckpt
+*.lmdb
+*.csv
+*.csv.gz
+*.log
+*.out
+*.err
+**/prepared/
+
+# Temporary and backup files
+*.bak
+*.bak_*
+__pycache__/
+*.pyc
+
+# Compressed files
+*.zip
+*.tar
+*.tar.gz
+*.zst
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*.key
+

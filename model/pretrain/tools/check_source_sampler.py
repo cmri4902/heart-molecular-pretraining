@@ -125,6 +125,7 @@ def build_parser():
     p.add_argument("--virtual-identities", type=int, default=None,
                    help="number of eligible virtual Ugi training identities")
     p.add_argument("--lipid-splits", default=None)
+    p.add_argument("--ugi-molecular-split", default=None)
     p.add_argument("--lnpdb-splits", default=None)
     p.add_argument("--batches", type=int, default=0,
                    help="verify the realised composition of the first K batches delivered by the "
@@ -298,8 +299,13 @@ def realised(ns):
     if not ns.lipid_splits:
         print("FAIL  --lipid-splits is required")
         return 1
-    sources.append({"name": "virtual_ugi", "lmdbs": splits_lmdbs(ns.lipid_splits, "train"),
-                    "fraction": 1.0 - f_lnpdb})
+    if ns.ugi_molecular_split:
+        part = _load_sampler_module().load_ugi_molecular_split(ns.lipid_splits, ns.ugi_molecular_split)
+        sources.append({"name": "virtual_ugi", "lmdbs": part["paths"],
+                        "fraction": 1.0 - f_lnpdb, "exclude_ordinals": part["validation_ordinals"]})
+    else:
+        sources.append({"name": "virtual_ugi", "lmdbs": splits_lmdbs(ns.lipid_splits, "train"),
+                        "fraction": 1.0 - f_lnpdb})
 
     groups = max(1, int(ns.updates) * max(1, int(ns.update_freq)))
     dataset = SourceWeightedLMDBDataset(
@@ -384,6 +390,13 @@ def derive_replay(ns):
                     "or an explicit --general-records")
             path = os.path.join(ns.general_data, "train.lmdb")
             n_general, shards["general"] = swd.count_lmdb_records([path])
+        if ns.ugi_molecular_split:
+            if not ns.lipid_splits or ns.virtual_records is not None or ns.general_records is not None:
+                raise swd.ReplayDerivationError("molecular split requires original --lipid-splits and measured counts")
+            part = swd.load_ugi_molecular_split(ns.lipid_splits, ns.ugi_molecular_split)
+            n_virtual = part["n_train"]
+            shards["virtual_ugi"] = {"molecular_split_sha256": part["sha256"], "n_valid": part["n_valid"]}
+            print(" ugi molecular split sha256", part["sha256"])
         if n_virtual is None:
             if not ns.lipid_splits:
                 raise swd.ReplayDerivationError(

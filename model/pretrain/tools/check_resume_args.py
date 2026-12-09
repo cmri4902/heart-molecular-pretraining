@@ -65,6 +65,10 @@ def main(argv=None):
     except TypeError:  # torch < 1.13
         ck = torch.load(ns.checkpoint, map_location="cpu")
     args = ck["args"]
+    # The molecular partition cannot be changed even with --allow-change.
+    if not same(getattr(args, "ugi_molecular_split_sha256", None), wanted.get("ugi-molecular-split-sha256")):
+        print("MISMATCH: Ugi molecular split SHA-256; incompatible resume")
+        return 1
     bad = []
     for key in KEYS:
         if key not in wanted:

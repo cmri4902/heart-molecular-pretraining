@@ -61,6 +61,7 @@ from unimol.data.source_weighted_dataset import (
     SourceWeightedLMDBDataset,
     arm_presentation_fractions,
     count_lmdb_records,
+    load_ugi_molecular_split,
     cumulative_source_total,
     derive_general_replay_fraction,
     schedule_quantisation_bound,
@@ -93,6 +94,8 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
     @staticmethod
     def add_args(parser):
         UniMolTaskContrastiveContinual.add_args(parser)
+        parser.add_argument("--ugi-molecular-split", default=None)
+        parser.add_argument("--ugi-molecular-split-sha256", default=None)
         parser.add_argument(
             "--lnpdb-presentation-fraction", type=float, default=0.0,
             help="CMRI_model: fraction of MOLECULE PRESENTATIONS per contrastive group taken from "
@@ -190,6 +193,19 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
                              "size for this task (448 for the H200 arms)")
         return size
 
+    def _ugi_molecular_partition(self):
+        path = getattr(self.args, "ugi_molecular_split", None)
+        sha = getattr(self.args, "ugi_molecular_split_sha256", None)
+        if not path and not sha:
+            return None
+        if not path or not sha or not getattr(self.args, "lipid_splits", None):
+            raise ValueError("molecular split requires path, SHA-256 and original --lipid-splits")
+        if not getattr(self, "_ugi_partition_cache", None):
+            self.lipid_lmdbs("train")
+            self.lipid_lmdbs("valid")
+            self._ugi_partition_cache = load_ugi_molecular_split(self.args.lipid_splits, path, sha)
+        return self._ugi_partition_cache
+
     def _source_lmdbs(self, source, split):
         """LMDB paths of one source for one split, or [] when not configured."""
         if source == GENERAL:
@@ -199,6 +215,11 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
                 raise FileNotFoundError("general dataset not found: %s" % path)
             return [path], {}
         if source == VIRTUAL:
+            partition = self._ugi_molecular_partition()
+            if partition is not None:
+                return partition["paths"], {"molecular_split_sha256": partition["sha256"],
+                    "molecular_split_seed": partition["seed"],
+                    "n_train": partition["n_train"], "n_valid": partition["n_valid"]}
             paths, meta = self.lipid_lmdbs(split if split == TRAIN_SPLIT else "valid")
             return paths, meta
         if source == LNPDB:
@@ -223,6 +244,11 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
 
     def _count_training_records(self, source):
         """Training-eligible record count of one source's TRAIN LMDBs."""
+        if source == VIRTUAL:
+            partition = self._ugi_molecular_partition()
+            if partition is not None:
+                return partition["n_train"], {"molecular_split_sha256": partition["sha256"],
+                                             "n_valid": partition["n_valid"]}
         paths, _meta = self._source_lmdbs(source, TRAIN_SPLIT)
         if not paths:
             raise ReplayDerivationError(
@@ -241,6 +267,8 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
         """
         n_general = getattr(self.args, "general_record_count", None)
         n_virtual = getattr(self.args, "virtual_record_count", None)
+        if self._ugi_molecular_partition() is not None and (n_general is not None or n_virtual is not None):
+            raise ValueError("v2 molecular split requires measured replay counts")
         provenance_shards = {}
         if n_general is None:
             n_general, shards = self._count_training_records(GENERAL)
@@ -471,7 +499,12 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
             counts = self._three_d_counts(name, paths)
             if counts:
                 three_d[name] = counts
-            sources.append({"name": name, "lmdbs": paths, "fraction": fraction})
+            spec = {"name": name, "lmdbs": paths, "fraction": fraction}
+            if name == VIRTUAL:
+                partition = self._ugi_molecular_partition()
+                if partition is not None:
+                    spec["exclude_ordinals"] = partition["validation_ordinals"]
+            sources.append(spec)
 
         dataset = SourceWeightedLMDBDataset(
             sources, group_size=group_size, n_groups=virtual_epoch, seed=self.args.seed,
@@ -607,14 +640,18 @@ class UniMolTaskContrastiveLipidSources(UniMolTaskContrastiveContinual):
                 "--valid-subset). An arm must not silently evaluate on fewer held-out sets "
                 "than the arm it is compared with." % (split, source, split))
         counts = self._three_d_counts(source, paths)
+        partition = self._ugi_molecular_partition() if source == VIRTUAL else None
         dataset = ConcatLMDBDataset(
-            paths, name=split, max_open_envs=getattr(self.args, "max_open_lmdb_envs", 64),
+            paths, name=split,
+            selected_ordinals=partition["validation_ordinals"] if partition is not None else None, max_open_envs=getattr(self.args, "max_open_lmdb_envs", 64),
             three_d_counts=({i: counts[p] for i, p in enumerate(paths) if p in counts}
                             if counts else None))
         report = {
             "split": split,
             "source": source,
-            "kind": "FIXED fully enumerated held-out manifest (never source-scheduled)",
+            "kind": ("FIXED molecule-level held-out manifest, seeded random order"
+                     if partition is not None else
+                     "FIXED fully enumerated held-out manifest (never source-scheduled)"),
             "n_records": len(dataset),
             "n_lmdb_shards": len(paths),
             "manifest_digest": dataset.manifest_digest(),

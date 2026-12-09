@@ -3,7 +3,7 @@
 # CMRI_model continual pretraining — ARM B
 #
 #     model display name : CMRI_model-Ugi-LNPDB
-#     run name           : CMRI_model-continual-ugi-lnpdb
+#     run name           : CMRI_model-continual-ugi-lnpdb-v2
 #     LNPDB              : 5% of ALL MOLECULE PRESENTATIONS -- 22 or 23 of
 #                          every 448 molecules. NOT a LUMI per-epoch data
 #                          weight, NOT 5% of the lipid stream, and NOT the
@@ -42,7 +42,7 @@ CMRI_ARM_SCRIPT="${BASH_SOURCE[0]}"
 
 CMRI_ARM="B"
 CMRI_MODEL_NAME="CMRI_model-Ugi-LNPDB"
-CMRI_RUN_NAME="CMRI_model-continual-ugi-lnpdb"
+CMRI_RUN_NAME="CMRI_model-continual-ugi-lnpdb-v2"
 CMRI_LNPDB_FRACTION="${CMRI_LNPDB_FRACTION:-0.05}"
 
 export CMRI_LNPDB_SPLITS="${CMRI_LNPDB_SPLITS:-/project/yli4/ypan/lipid_library/lnpdb_heart/lmdb_full/splits.json}"

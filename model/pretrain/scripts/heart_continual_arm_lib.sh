@@ -76,6 +76,7 @@ Required environment:
                             default $CMRI_GENERAL_CHECKPOINT_DEFAULT
   CMRI_UGI_SPLITS           virtual Ugi lmdb splits.json
                             default $CMRI_UGI_SPLITS_DEFAULT
+  CMRI_UGI_MOLECULAR_SPLIT frozen shared Ugi molecular split v2 JSON
   CMRI_LNPDB_SPLITS         LNPDB lmdb splits.json  (ARM B ONLY, required)
 Optional environment:
   CMRI_OUTPUT_ROOT          default $CMRI_OUTPUT_ROOT_DEFAULT
@@ -145,6 +146,8 @@ cmri_arm_resolve() {
 
     CMRI_GENERAL_CHECKPOINT="${CMRI_GENERAL_CHECKPOINT:-$CMRI_GENERAL_CHECKPOINT_DEFAULT}"
     CMRI_UGI_SPLITS="${CMRI_UGI_SPLITS:-$CMRI_UGI_SPLITS_DEFAULT}"
+    CMRI_UGI_MOLECULAR_SPLIT="${CMRI_UGI_MOLECULAR_SPLIT:-/project/yli4/ypan/lipid_library/ugi_molecular_split_v2/molecular_split.json}"
+    [ -r "$CMRI_UGI_MOLECULAR_SPLIT" ] || cmri_die "Create v2 molecular split first: $CMRI_UGI_MOLECULAR_SPLIT"
     CMRI_UGI_3D_VIEW="${CMRI_UGI_3D_VIEW:-/project/yli4/ypan/audits/ugi_3d_final_view/final_dataset_view.json}"
     [ -r "$CMRI_UGI_3D_VIEW" ] || cmri_die "Missing Ugi 3D view: $CMRI_UGI_3D_VIEW"
     CMRI_OUTPUT_ROOT="${CMRI_OUTPUT_ROOT:-$CMRI_OUTPUT_ROOT_DEFAULT}"
@@ -229,6 +232,8 @@ cmri_arm_resolve() {
     # replay share is a free parameter.
     CMRI_TASK_ARGS=(
         --lipid-splits "$CMRI_UGI_SPLITS"
+        --ugi-molecular-split "$CMRI_UGI_MOLECULAR_SPLIT"
+        --ugi-molecular-split-sha256 "$CMRI_UGI_MOLECULAR_SHA"
         --lnpdb-presentation-fraction "$CMRI_LNPDB_FRACTION"
         --general-replay-mode reference-weights
         --general-reference-weight "$CMRI_GENERAL_REFERENCE_WEIGHT"
@@ -244,14 +249,14 @@ cmri_arm_resolve() {
         --source-schedule-horizon-updates "$CMRI_MAX_STEPS"
         --require-source-fraction-tolerance 1e-6
     )
-    if [ -n "${CMRI_GENERAL_RECORDS:-}" ] && [ -n "${CMRI_VIRTUAL_RECORDS:-}" ]; then
-        CMRI_TASK_ARGS+=(--general-record-count "$CMRI_GENERAL_RECORDS"
-                         --virtual-record-count "$CMRI_VIRTUAL_RECORDS")
-    fi
     [ -n "${CMRI_LNPDB_SPLITS:-}" ] && CMRI_TASK_ARGS+=(--lnpdb-splits "$CMRI_LNPDB_SPLITS")
     [ -n "${CMRI_UGI_3D_VIEW:-}" ]  && CMRI_TASK_ARGS+=(--lipid-3d-view "$CMRI_UGI_3D_VIEW")
     [ -n "${CMRI_LNPDB_3D_VIEW:-}" ] && CMRI_TASK_ARGS+=(--lnpdb-3d-view "$CMRI_LNPDB_3D_VIEW")
     if [ -n "${CMRI_EXTRA_TASK_ARGS:-}" ]; then
+        case " $CMRI_EXTRA_TASK_ARGS " in
+            *" --ugi-molecular-split"*|*" --lipid-splits"*|*" --virtual-record-count"*|*" --general-record-count"*)
+                cmri_die "do not override v2 split or measured counts through CMRI_EXTRA_TASK_ARGS" ;;
+        esac
         # shellcheck disable=SC2206
         CMRI_TASK_ARGS+=(${CMRI_EXTRA_TASK_ARGS})
     fi
@@ -289,6 +294,8 @@ virtual_ugi_fraction       $CMRI_FRACTION_VIRTUAL
 lnpdb_fraction             $CMRI_LNPDB_FRACTION
 ugi_splits                 $CMRI_UGI_SPLITS
 ugi_splits_sha256          ${CMRI_UGI_SHA:-<not computed in this mode>}
+ugi_molecular_split        $CMRI_UGI_MOLECULAR_SPLIT
+ugi_molecular_split_sha256 $CMRI_UGI_MOLECULAR_SHA
 lnpdb_splits               ${CMRI_LNPDB_SPLITS:-<none>}
 lnpdb_splits_sha256        ${CMRI_LNPDB_SHA:-<none>}
 max_steps                  $CMRI_MAX_STEPS
@@ -337,8 +344,8 @@ PY
 }
 
 cmri_arm_compare() {
-    local other_a="$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi/matched_configuration.txt"
-    local other_b="$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi-lnpdb/matched_configuration.txt"
+    local other_a="$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi-v2/matched_configuration.txt"
+    local other_b="$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi-lnpdb-v2/matched_configuration.txt"
     echo "=== this arm ($CMRI_ARM) ==="
     cmri_arm_fingerprint
     for f in "$other_a" "$other_b"; do
@@ -458,37 +465,31 @@ cmri_v2_config_sha() {
 # here; the legacy --general-data-weight / --lipid-data-weight path is not used
 # as well, which would apply them twice.
 #
-# Fails closed. If the counts cannot be measured the arm refuses to continue,
-# unless BOTH CMRI_GENERAL_RECORDS and CMRI_VIRTUAL_RECORDS are given, which is
-# a preflight/testing override and is recorded as such in the fingerprint so it
-# can never be mistaken for a measurement.
+# Fails closed. v2 requires measured counts; no explicit count overrides.
 cmri_derive_general_replay() {
     local py="${CMRI_PYTHON:-python}" tool args out
     tool="$CMRI_REPO/model/pretrain/tools/check_source_sampler.py"
     [ -f "$tool" ] || cmri_die "missing $tool (needed to derive the General replay fraction)"
 
-    CMRI_REPLAY_SOURCE="measured from the training LMDBs"
+    CMRI_REPLAY_SOURCE="measured from the training LMDBs and v2 molecular index"
     args=(--derive-replay
           --group-size "$CMRI_BATCH_SIZE" --updates "$CMRI_MAX_STEPS"
           --update-freq "$CMRI_UPDATE_FREQ" --lnpdb-fraction "$CMRI_LNPDB_FRACTION"
           --general-reference-weight "$CMRI_GENERAL_REFERENCE_WEIGHT"
           --virtual-reference-weight "$CMRI_VIRTUAL_REFERENCE_WEIGHT")
     if [ -n "${CMRI_GENERAL_RECORDS:-}" ] || [ -n "${CMRI_VIRTUAL_RECORDS:-}" ]; then
-        [ -n "${CMRI_GENERAL_RECORDS:-}" ] && [ -n "${CMRI_VIRTUAL_RECORDS:-}" ] \
-            || cmri_die "set BOTH CMRI_GENERAL_RECORDS and CMRI_VIRTUAL_RECORDS, or neither. A half-specified count would mix a measured count with an assumed one."
-        args+=(--general-records "$CMRI_GENERAL_RECORDS"
-               --virtual-records "$CMRI_VIRTUAL_RECORDS")
-        CMRI_REPLAY_SOURCE="EXPLICIT OVERRIDE (CMRI_GENERAL_RECORDS/CMRI_VIRTUAL_RECORDS) -- NOT measured"
-        cmri_warn "using explicit record counts for the replay derivation; production must measure the real LMDBs"
-    else
-        args+=(--general-data "$CMRI_DATA_PATH" --lipid-splits "$CMRI_UGI_SPLITS")
+        cmri_die "v2 requires measured record counts; unset CMRI_GENERAL_RECORDS and CMRI_VIRTUAL_RECORDS"
     fi
+    args+=(--general-data "$CMRI_DATA_PATH" --lipid-splits "$CMRI_UGI_SPLITS"
+           --ugi-molecular-split "$CMRI_UGI_MOLECULAR_SPLIT")
     [ -n "${CMRI_REPLAY_RECEIPT:-}" ] && args+=(--json-out "$CMRI_REPLAY_RECEIPT")
 
     out="$("$py" "$tool" "${args[@]}" 2>&1)" || {
         printf '%s\n' "$out" >&2
         cmri_die "could not derive the General replay fraction. It is never defaulted: a wrong replay fraction silently changes the experiment. Verify the general train.lmdb and the virtual Ugi manifests, then re-run."
     }
+    CMRI_UGI_MOLECULAR_SHA="$(printf '%s\n' "$out" | sed -n 's/^ ugi molecular split sha256 \([0-9a-f]*\)$/\1/p' | head -1)"
+    [ "${#CMRI_UGI_MOLECULAR_SHA}" = 64 ] || cmri_die "could not obtain molecular split digest"
     CMRI_GENERAL_FRACTION="$(printf '%s\n' "$out" | sed -n 's/^ p_general = \([0-9.]*\) .*/\1/p' | head -1)"
     CMRI_GENERAL_RECORDS_SEEN="$(printf '%s\n' "$out" | sed -n 's/^ general records (training-eligible) *\([0-9]*\)$/\1/p' | head -1)"
     CMRI_VIRTUAL_RECORDS_SEEN="$(printf '%s\n' "$out" | sed -n 's/^ virtual Ugi records *\([0-9]*\)$/\1/p' | head -1)"
@@ -532,7 +533,14 @@ cmri_arm_build_command() {
         "MAX_STEPS=$CMRI_MAX_STEPS"
     )
     [ -n "$CMRI_SMOKE_UPDATES" ] && CMRI_ENV+=("HEART_CONTINUAL_SMOKE_UPDATES=$CMRI_SMOKE_UPDATES")
-    [ -n "${CMRI_EXTRA_ENV:-}" ] && CMRI_ENV+=(${CMRI_EXTRA_ENV})
+    if [ -n "${CMRI_EXTRA_ENV:-}" ]; then
+        local override
+        for override in ${CMRI_EXTRA_ENV}; do
+            case "$override" in HEART_SOURCE_ARGS=*|HEART_LIPID_SPLITS=*|HEART_CONTINUAL_TASK=*|RUN_NAME=*|HEART_EXTRA_ARGS=*)
+                cmri_die "refusing v2-sensitive CMRI_EXTRA_ENV override: ${override%%=*}" ;; esac
+        done
+        CMRI_ENV+=(${CMRI_EXTRA_ENV})
+    fi
     # Node selection: CONFIGURABLE, defaulting to cmri-gpu05 because the H200
     # CUDA diagnostic passed there and failed on cmri-gpu04. An explicit
     # CMRI_GPU_NODELIST or CMRI_GPU_EXCLUDE takes precedence over the default,
@@ -599,6 +607,7 @@ cmri_arm_preflight() {
         --lnpdb-fraction "$CMRI_LNPDB_FRACTION" \
         --general-fraction "$CMRI_GENERAL_FRACTION" \
         --virtual-epoch-groups "$CMRI_VIRTUAL_EPOCH_GROUPS" \
+        --virtual-identities "$CMRI_VIRTUAL_RECORDS_SEEN" \
         ${CMRI_LNPDB_IDENTITIES:+--lnpdb-identities "$CMRI_LNPDB_IDENTITIES"} \
         --plan-only \
         || cmri_die "the source sampler schedule cannot honour this configuration"
@@ -624,6 +633,8 @@ cmri_arm_preflight() {
     echo "--- pre-flight 4/4: Uni-Core task registration ---"
     if (cd "$CMRI_REPO/model" && "$py" pretrain/tools/check_continual_registry.py \
             --user-dir ./unimol --task "$CMRI_TASK" \
+            --require-option=--ugi-molecular-split \
+            --require-option=--ugi-molecular-split-sha256 \
             --require-option=--lnpdb-presentation-fraction \
             --require-option=--general-presentation-fraction \
             --require-option=--source-virtual-epoch-groups \
@@ -657,6 +668,17 @@ EOF
     [ "${CMRI_CONFIRM_SUBMIT:-0}" = "1" ] \
         || cmri_die "--submit also requires CMRI_CONFIRM_SUBMIT=1 in the environment (two independent confirmations are deliberate)"
     command -v sbatch >/dev/null 2>&1 || cmri_die "sbatch not found: submit from a CMRI login node"
+    local recorded other
+    if [ -f "$CMRI_SAVE_DIR/checkpoint_last.pt" ] && [ ! -f "$CMRI_SAVE_DIR/matched_configuration.txt" ]; then
+        cmri_die "v2 resume has no recorded split fingerprint: $CMRI_SAVE_DIR"
+    fi
+    for other in "$CMRI_SAVE_DIR/matched_configuration.txt" \
+        "$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi-v2/matched_configuration.txt" \
+        "$CMRI_OUTPUT_ROOT/$CMRI_RUN_SUBDIR/CMRI_model-continual-ugi-lnpdb-v2/matched_configuration.txt"; do
+        [ -f "$other" ] || continue
+        recorded="$(sed -n 's/^ugi_molecular_split_sha256  *//p' "$other")"
+        [ "$recorded" = "$CMRI_UGI_MOLECULAR_SHA" ] || cmri_die "v2 split mismatch: $other"
+    done
     mkdir -p "$CMRI_OUTPUT_ROOT/slurm" "$CMRI_SAVE_DIR"
     cmri_arm_fingerprint > "$CMRI_SAVE_DIR/matched_configuration.txt"
     cmri_log "matched configuration recorded: $CMRI_SAVE_DIR/matched_configuration.txt"

@@ -3,7 +3,7 @@
 # CMRI_model continual pretraining — ARM A
 #
 #     model display name : CMRI_model-Ugi
-#     run name           : CMRI_model-continual-ugi
+#     run name           : CMRI_model-continual-ugi-v2
 #     lipid source       : the virtual Ugi library (LUMI-lab-derived building
 #                          blocks, enumerated and QC'd by this project) --
 #                          100% OF THE LIPID STREAM, and 1 - p_general of all
@@ -49,7 +49,7 @@ CMRI_ARM_SCRIPT="${BASH_SOURCE[0]}"
 
 CMRI_ARM="A"
 CMRI_MODEL_NAME="CMRI_model-Ugi"
-CMRI_RUN_NAME="CMRI_model-continual-ugi"
+CMRI_RUN_NAME="CMRI_model-continual-ugi-v2"
 CMRI_LNPDB_FRACTION="0.0"
 
 cmri_arm_parse "$@"

@@ -79,6 +79,53 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_OPEN_ENVS = 64
 
 
+# One read-only environment per canonical path in each process. Both v2
+# partitions may access the same physical shard.
+_SHARED_ENVS = {}
+_SHARED_PID = os.getpid()
+
+
+class _ReadOnlyEnvLease:
+    def __init__(self, path):
+        global _SHARED_PID, _SHARED_ENVS
+        self.closed = True
+        pid = os.getpid()
+        if _SHARED_PID != pid:
+            # Never use an inherited LMDB environment in a worker.
+            _SHARED_ENVS = {}
+            _SHARED_PID = pid
+        self.path = os.path.realpath(path)
+        self.pid = pid
+        if self.path not in _SHARED_ENVS:
+            _SHARED_ENVS[self.path] = [lmdb.open(self.path, subdir=False,
+                readonly=True, lock=False, readahead=False, meminit=False,
+                max_readers=256), 0]
+        entry = _SHARED_ENVS[self.path]
+        entry[1] += 1
+        self.env = entry[0]
+        self.closed = False
+
+    def begin(self, *args, **kwargs):
+        if self.closed or self.pid != os.getpid():
+            raise RuntimeError("LMDB lease closed or inherited across fork")
+        return self.env.begin(*args, **kwargs)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.pid == os.getpid() == _SHARED_PID:
+            entry = _SHARED_ENVS[self.path]
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _SHARED_ENVS[self.path]
+                entry[0].close()
+        self.env = None
+
+    def __del__(self):
+        self.close()
+
+
 def deterministic_group_counts(group_index, group_size, fractions):
     """Integer per-source counts for one group; the schedule described above.
 
@@ -157,8 +204,7 @@ def count_lmdb_records(paths):
     for path in paths:
         if not os.path.isfile(path):
             raise ReplayDerivationError("LMDB not found: %s" % path)
-        env = lmdb.open(path, subdir=False, readonly=True, lock=False,
-                        readahead=False, meminit=False)
+        env = _ReadOnlyEnvLease(path)
         try:
             with env.begin() as txn:
                 n = int(txn.stat()["entries"])
@@ -171,6 +217,77 @@ def count_lmdb_records(paths):
     if total <= 0:
         raise ReplayDerivationError("no records across %d shard(s)" % len(paths))
     return total, per_shard
+
+
+def _ugi_inventory(splits_path):
+    """Canonical physical shard order, independent of old split membership."""
+    splits_path = os.path.realpath(splits_path)
+    root = os.path.dirname(splits_path)
+    with open(splits_path, "rb") as f:
+        raw = f.read()
+    meta = json.loads(raw)
+    if meta.get("complete") is not True or meta.get("smoke"):
+        raise ValueError("Ugi source splits are not final production data")
+    paths = sorted(os.path.realpath(os.path.join(root, p))
+                   for p in meta["train"] + meta["valid"])
+    if not paths or len(paths) != len(set(paths)):
+        raise ValueError("Ugi inventory has duplicate or missing shards")
+    if any(os.path.commonpath([root, p]) != root for p in paths):
+        raise ValueError("Ugi shard outside source root")
+    with open(os.path.join(root, "manifest.json"), "rb") as f:
+        manifest_raw = f.read()
+    if hashlib.sha256(manifest_raw).hexdigest() != meta["manifest_sha256"]:
+        raise ValueError("Ugi original manifest hash mismatch")
+    manifest = json.loads(manifest_raw)
+    expected = {os.path.realpath(os.path.join(root, row["lmdb"])): int(row["n_records"])
+                for row in manifest["shards"]}
+    if (manifest.get("complete") is not True or manifest.get("smoke") or len(expected) != len(manifest["shards"])
+            or set(paths) != set(expected)):
+        raise ValueError("Ugi shard inventory does not match final manifest")
+    total, rows = count_lmdb_records(paths)
+    sizes = [row["records"] for row in rows]
+    if (sizes != [expected[p] for p in paths] or total != int(manifest["n_records"])
+            or any(sum(expected[os.path.realpath(os.path.join(root, p))] for p in meta[part])
+                   != int(meta["n_records"][part]) for part in ("train", "valid"))):
+        raise ValueError("Ugi physical counts differ from original metadata")
+    return paths, sizes, hashlib.sha256(raw).hexdigest()
+
+
+def _checked_ordinals(values, total):
+    arr = np.asarray(values)
+    if (arr.ndim != 1 or arr.dtype.kind not in "iu" or not 0 < len(arr) < total
+            or np.any(arr < 0) or np.any(arr >= total) or len(np.unique(arr)) != len(arr)):
+        raise ValueError("invalid or duplicate validation ordinals")
+    return arr.astype(np.int64)
+
+
+def load_ugi_molecular_split(splits_path, molecular_path, expected_sha=None):
+    with open(molecular_path, "rb") as f:
+        raw = f.read()
+    sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha is not None and sha != expected_sha:
+        raise ValueError("Ugi molecular split SHA-256 mismatch")
+    payload = json.loads(raw)
+    paths, sizes, source_sha = _ugi_inventory(splits_path)
+    root = os.path.dirname(os.path.realpath(splits_path))
+    if (payload.get("format") != "ugi-molecule-split-v2"
+            or payload.get("source_splits_sha256") != source_sha
+            or payload.get("shards") != [{"path": os.path.relpath(p, root), "records": n}
+                                        for p, n in zip(paths, sizes)]):
+        raise ValueError("Ugi molecular split does not match original physical inventory")
+    order = _checked_ordinals(payload["validation_ordinals"], sum(sizes))
+    if (len(order) != payload["n_valid"] or sum(sizes) - len(order) != payload["n_train"]
+            or not 0 < payload["validation_fraction"] < 1
+            or len(order) != round(sum(sizes) * payload["validation_fraction"])):
+        raise ValueError("Ugi molecular split count mismatch")
+    return {"paths": paths, "sizes": sizes, "validation_ordinals": order,
+            "n_train": payload["n_train"], "n_valid": payload["n_valid"],
+            "seed": payload["seed"], "sha256": sha}
+
+
+def _complement_thresholds(excluded, total):
+    keys = np.sort(_checked_ordinals(excluded, total))
+    return keys - np.arange(len(keys), dtype=np.int64)
 
 
 def derive_general_replay_fraction(n_general, n_virtual,
@@ -323,6 +440,7 @@ class SourceWeightedLMDBDataset:
         self._source_shards = []      # source -> list of flat shard indexes
         self._source_cdf = []         # source -> cumulative record counts (for shard choice)
         self.source_records = []
+        self._source_exclusion_thresholds = []
         for si, src in enumerate(sources):
             paths = [os.path.abspath(p) for p in src["lmdbs"]]
             if not paths:
@@ -355,7 +473,10 @@ class SourceWeightedLMDBDataset:
                 sizes.append(n)
             self._source_shards.append(flat)
             self._source_cdf.append(np.cumsum(np.asarray(sizes, dtype=np.int64)))
-            self.source_records.append(int(sum(sizes)))
+            excluded = src.get("exclude_ordinals")
+            self._source_exclusion_thresholds.append(None if excluded is None else
+                _complement_thresholds(excluded, sum(sizes)))
+            self.source_records.append(int(sum(sizes) - (0 if excluded is None else len(excluded))))
 
         # a source that never contributes is a configuration error, not a silent no-op
         for si, f in enumerate(self.fractions):
@@ -482,6 +603,9 @@ class SourceWeightedLMDBDataset:
                 raise ValueError("source %r cannot supply %d distinct records"
                                  % (self.source_names[si], k))
             ordinals = rng.choice(n, size=k, replace=False)
+            thresholds = self._source_exclusion_thresholds[si]
+            if thresholds is not None:
+                ordinals = ordinals + np.searchsorted(thresholds, ordinals, side="right")
             cdf = self._source_cdf[si]
             local_shard = np.searchsorted(cdf, ordinals, side="right")
             starts = np.concatenate([[0], cdf[:-1]])
@@ -619,8 +743,7 @@ class SourceWeightedLMDBDataset:
     # ----------------------------------------------------------------- lmdb access
     @staticmethod
     def connect_db(lmdb_path):
-        return lmdb.open(lmdb_path, subdir=False, readonly=True, lock=False,
-                         readahead=False, meminit=False, max_readers=256)
+        return _ReadOnlyEnvLease(lmdb_path)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -715,7 +838,7 @@ class ConcatLMDBDataset:
     """
 
     def __init__(self, lmdbs, *, name="valid", max_open_envs=DEFAULT_MAX_OPEN_ENVS,
-                 three_d_counts=None):
+                 three_d_counts=None, selected_ordinals=None):
         self.name = name
         self.db_paths = [os.path.abspath(p) for p in lmdbs]
         if not self.db_paths:
@@ -737,11 +860,21 @@ class ConcatLMDBDataset:
         self._len = int(self.cumulative[-1]) if len(self.cumulative) else 0
         if self._len == 0:
             raise ValueError("%r is empty" % name)
+        self.selected_ordinals = (None if selected_ordinals is None else
+                                  _checked_ordinals(selected_ordinals, self._len))
+        if self.selected_ordinals is not None:
+            self._len = len(self.selected_ordinals)
         self.max_open_envs = int(max_open_envs)
+        if self.max_open_envs < 1:
+            raise ValueError("max_open_envs must be >= 1")
         self._envs = OrderedDict()
         self._env_pid = os.getpid()
         self.env_stats = {"opened": 0, "evicted": 0}
         self.three_d_counts = dict(three_d_counts or {})
+        if self.selected_ordinals is not None:
+            for shard, counts in self.three_d_counts.items():
+                if len(counts) != self.sizes[shard]:
+                    raise ValueError("3D prefix index length differs from physical shard count")
 
     connect_db = staticmethod(SourceWeightedLMDBDataset.connect_db)
     __getstate__ = SourceWeightedLMDBDataset.__getstate__
@@ -757,9 +890,10 @@ class ConcatLMDBDataset:
     def locate(self, idx):
         if not 0 <= int(idx) < self._len:
             raise IndexError("index %d outside 0..%d" % (idx, self._len - 1))
-        shard = int(np.searchsorted(self.cumulative, int(idx), side="right"))
+        ordinal = int(idx) if self.selected_ordinals is None else int(self.selected_ordinals[int(idx)])
+        shard = int(np.searchsorted(self.cumulative, ordinal, side="right"))
         start = 0 if shard == 0 else int(self.cumulative[shard - 1])
-        return 0, shard, int(idx) - start
+        return 0, shard, ordinal - start
 
     @lru_cache(maxsize=16)
     def __getitem__(self, idx):
@@ -782,4 +916,7 @@ class ConcatLMDBDataset:
         for path, n in zip(self.db_paths, self.sizes):
             h.update(("%s:%d\n" % (os.path.basename(os.path.dirname(path)) + "/"
                                    + os.path.basename(path), n)).encode("utf-8"))
+        if self.selected_ordinals is not None:
+            h.update(b"\0molecule-level-validation-v2\0")
+            h.update(self.selected_ordinals.astype("<i8").tobytes())
         return h.hexdigest()

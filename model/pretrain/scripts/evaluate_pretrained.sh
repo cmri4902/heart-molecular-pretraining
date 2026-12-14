@@ -1,7 +1,8 @@
 #!/bin/bash -l
 # Submit a frozen HEART benchmark for one validation dataset.
 # Place in model/pretrain/scripts/ alongside the existing Slurm launchers.
-# From the repository root:
+# From the repository root (defaults to lnpdb when no argument is given):
+#   bash model/pretrain/scripts/evaluate_pretrained.sh
 #   bash model/pretrain/scripts/evaluate_pretrained.sh lnpdb
 #   bash model/pretrain/scripts/evaluate_pretrained.sh ugi
 #   bash model/pretrain/scripts/evaluate_pretrained.sh general
@@ -18,6 +19,7 @@ set -euo pipefail
 usage() {
     cat <<'USAGE'
 Usage: bash model/pretrain/scripts/evaluate_pretrained.sh [lnpdb|ugi|general]
+  No argument defaults to lnpdb. Slurm and worker arguments are handled internally.
   lnpdb   : 498 held-out LNPDB molecules (default)
   ugi     : 30,365 held-out Virtual Ugi records
   general : 98,844 held-out General records
@@ -63,8 +65,22 @@ fi
 script=$(realpath "${BASH_SOURCE[0]}")
 repo=$(cd "$(dirname "$script")/../../.." && pwd -P)
 output=/project/yli4/ypan/evaluation/pretrained
-[[ -f "$repo/model/pretrain/tools/evaluate_pretrained.py" ]] || {
-    echo "ERROR: companion script missing: $repo/model/pretrain/tools/evaluate_pretrained.py" >&2; exit 1;
+evaluator="$repo/model/pretrain/tools/evaluate_pretrained.py"
+[[ -f "$evaluator" ]] || {
+    echo "ERROR: companion script missing: $evaluator" >&2; exit 1;
+}
+# Catch the known Model B directory typo before requesting a GPU.
+# Do not rename directories or silently edit the companion Python file.
+model_b_old='CMRI_model_continual-ugi-lnpdb-v2-ckpt-gbf-v2'
+model_b_dir='CMRI_model-continual-ugi-lnpdb-v2-ckpt-gbf-v2'
+model_b_checkpoint="/project/yli4/ypan/runs/h200/CMRI_model/arms/$model_b_dir/checkpoint_best.pt"
+if grep -Fq -- "$model_b_old" "$evaluator"; then
+    echo "ERROR: outdated Model B path in $evaluator" >&2
+    echo "Replace $model_b_old with $model_b_dir before submitting." >&2
+    exit 1
+fi
+[[ -r "$model_b_checkpoint" && -f "$model_b_checkpoint" ]] || {
+    echo "ERROR: Model B checkpoint missing or unreadable: $model_b_checkpoint" >&2; exit 1;
 }
 mkdir -p "$output/slurm"
 # Request one H200; Python evaluates the three checkpoints sequentially.

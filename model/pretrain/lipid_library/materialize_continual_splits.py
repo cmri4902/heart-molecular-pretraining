@@ -2,6 +2,7 @@
 """Materialize frozen HEART Ugi v2 and LNPDB min6 partitions, without changing inputs.
 
 Export: python materialize_continual_splits.py
+Recover existing Ugi archives: python materialize_continual_splits.py --resume
 Reopen extracted archives: python materialize_continual_splits.py --configure-loader /path/to/extracted/ugi
 Requires lmdb, numpy (existing HEART inventory helper), and zstd executable for export.
 No training, conformer generation, or new random split. Only trusted local LMDBs.
@@ -105,7 +106,7 @@ def read_prefixes(root, view_path, paths, sizes, minimum=1):
         require(digest(root/filename) == view[field], f'Source hash mismatch: {root/filename}')
     rows = view['shards']
     index = {r['lmdb']: r for r in rows}
-    require(len(index) == len(rows) == len(paths) == view['shard_count'], '3D view coverage mismatch')
+    require(len(index) == len(rows) == len(paths) == view.get('shard_count', len(rows)), '3D view coverage mismatch')
     result = {}
     for path, size in zip(paths,sizes):
         row = index[str(path.relative_to(root))]
@@ -330,21 +331,88 @@ def configure_loader(root):
     print('Use the matching new splits.json and final_dataset_view.json. Existing production launcher guards may require a reviewed update.',flush=True)
 
 
+def verify_resume_ugi(path, split):
+    """Verify existing archive contents against embedded copy receipts, without extraction."""
+    require(path.is_file() and path.stat().st_size > 0, f'Missing archive: {path}')
+    prefix = f'ugi/{split}/'
+    manifest_name = prefix + 'split_manifest.json'
+    members = {}; manifest = None
+    print(f'Verifying existing archive: {path}', flush=True)
+    with subprocess.Popen(['zstd', '-q', '-dc', str(path)], stdout=subprocess.PIPE) as proc:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+                for member in tar:
+                    name = member.name
+                    require(member.isfile() and name.startswith(prefix) and name not in members,
+                            f'Unexpected/duplicate archive member: {name}')
+                    require(manifest is None, 'Unexpected member after split manifest')
+                    with tar.extractfile(member) as f:
+                        if name == manifest_name:
+                            require(member.size <= 64 << 20, 'Oversized split manifest')
+                            manifest = json.load(f)
+                            members[name] = (None, member.size)
+                        else:
+                            h = hashlib.sha256()
+                            for block in iter(lambda: f.read(4 << 20), b''):
+                                h.update(block)
+                            members[name] = (h.hexdigest(), member.size)
+            # Drain remaining tar padding and check decompressor exit status.
+            while proc.stdout.read(4 << 20):
+                pass
+            require(proc.wait() == 0, f'zstd verification failed: {path}')
+        except BaseException:
+            proc.kill() if proc.poll() is None else None
+            proc.wait()
+            raise
+    require(isinstance(manifest, dict), 'Missing split manifest')
+    require(manifest['dataset'] == 'ugi' and manifest['split'] == split
+            and manifest['n_records'] == EXPECTED['ugi'][split]
+            and manifest.get('verified_record_copy') is True, 'Ugi split receipt mismatch')
+    source = manifest['source']
+    require(digest(UGI_SPLIT) == UGI_SHA and source['frozen_split_sha256'] == UGI_SHA
+            and source['source_3d_view_sha256'] == digest(UGI_VIEW)
+            and Path(source['original_root']).resolve() == UGI.resolve()
+            and source['seed'] == 1, 'Ugi archive source mismatch')
+    expected_names = {manifest_name}; count = 0
+    for row in manifest['shards']:
+        lmdb_name = 'ugi/' + row['lmdb']; index_name = 'ugi/' + row['index']
+        require(lmdb_name.startswith(prefix) and index_name.startswith(prefix)
+                and lmdb_name not in expected_names and index_name not in expected_names
+                and lmdb_name != index_name, 'Duplicate/wrong split receipt member')
+        require(members[lmdb_name][0] == row['lmdb_sha256']
+                and members[index_name] == (row['index_sha256'], row['n_records']),
+                f'Archive member checksum mismatch: {lmdb_name}')
+        expected_names.update((lmdb_name, index_name)); count += row['n_records']
+    require(set(members) == expected_names and count == EXPECTED['ugi'][split],
+            'Ugi archive coverage/count mismatch')
+    print(f'Reusing verified Ugi {split}: {count:,} records', flush=True)
+
+
 def export(args):
     out=args.output.resolve(); partial=out.with_name(out.name+'.partial')
     for source in (UGI.resolve(),LNP.resolve(),UGI_SPLIT.parent.resolve(),UGI_VIEW.parent.resolve()):
         require(out!=source and source not in out.parents and out not in source.parents,'Output overlaps source')
-    require(not out.exists() and not partial.exists(),'Output or partial directory exists; preserve/review it before retrying')
+    require(not out.exists(), 'Final output already exists')
+    if args.resume:
+        require(partial.is_dir() and not partial.is_symlink(), 'Partial directory missing or symlinked')
+        require({p.name for p in partial.iterdir()} == {'ugi_train.tar.zst', 'ugi_valid.tar.zst'},
+                'Resume requires exactly the two existing Ugi archives; preserve/review other files')
+    else:
+        require(not partial.exists(), 'Partial directory exists; preserve/review it before retrying')
     require(shutil.which('zstd') is not None,'zstd executable not available')
     import lmdb  # fail before creating output if dependency is absent
-    out.parent.mkdir(parents=True,exist_ok=True); partial.mkdir()
+    out.parent.mkdir(parents=True,exist_ok=True); partial.mkdir(exist_ok=args.resume)
     scratch_parent=args.scratch.resolve() if args.scratch else partial
     require(scratch_parent.is_dir(),'Scratch parent missing')
     for source in (UGI.resolve(),LNP.resolve(),UGI_SPLIT.parent.resolve(),UGI_VIEW.parent.resolve()):
         require(scratch_parent!=source and source not in scratch_parent.parents,'Scratch overlaps source')
     with tempfile.TemporaryDirectory(prefix='heart-materialize-',dir=scratch_parent) as work:
         scratch=Path(work)
-        export_ugi(partial,scratch,args.repo.resolve(),args.threads)
+        if args.resume:
+            for split in ('train', 'valid'):
+                verify_resume_ugi(partial / f'ugi_{split}.tar.zst', split)
+        else:
+            export_ugi(partial,scratch,args.repo.resolve(),args.threads)
         export_lnpdb(partial,scratch,args.threads)
     provenance=partial/'provenance'; provenance.mkdir()
     for dataset,root,view in [('ugi',UGI,UGI_VIEW),('lnpdb',LNP,LNP/'final_dataset_view.json')]:
@@ -374,6 +442,7 @@ def main():
     ap.add_argument('--scratch',type=Path,help='Existing approved scratch directory (default: partial output)')
     ap.add_argument('--threads',type=int,default=2)
     ap.add_argument('--configure-loader',type=Path)
+    ap.add_argument('--resume',action='store_true',help='Reuse the two verified Ugi archives in the existing .partial directory')
     args=ap.parse_args(); require(args.threads>=1,'threads must be positive')
     if args.configure_loader: configure_loader(args.configure_loader)
     else: export(args)

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """HEART frozen-checkpoint benchmark; run from the HEART repository.
 
-Reuses the production Model B checkpoint's args, HEART task/criterion and
+Reuses the production Model B checkpoint's preprocessing args, HEART task/criterion and
+General checkpoint scoring weights by default (or continual weights on request).
 Uni-Core Trainer validation iterator/metric reducer. Never loads an optimizer,
 training dataset, training iterator, or calls a training/save-checkpoint step.
 Only run with trusted local checkpoints (torch.load uses pickle).
@@ -25,7 +26,7 @@ ARMS = ROOT / 'runs/h200/CMRI_model/arms'
 CHECKPOINTS = {
     'general': ROOT / 'runs/h200/full/heart-h200-b448-v1/checkpoint_best.pt',
     'model_a': ARMS / 'CMRI_model-continual-ugi-v2/checkpoint_best.pt',
-    'model_b': ARMS / 'CMRI_model_continual-ugi-lnpdb-v2-ckpt-gbf-v2/checkpoint_best.pt',
+    'model_b': ARMS / 'CMRI_model-continual-ugi-lnpdb-v2-ckpt-gbf-v2/checkpoint_best.pt',
 }
 LIPID = ROOT / 'lipid_library'
 U_SHA = 'd844e3e6f154bf0b3f39bede8495af25797c02286fa3bed7dc79d4e707b591da'
@@ -37,9 +38,11 @@ OBJECTIVES = ('loss', 'masked_acc', 'masked_token_loss', 'masked_coord_loss',
 ARCH_KEYS = ('arch', 'encoder_layers', 'encoder_embed_dim', 'encoder_ffn_embed_dim',
              'encoder_attention_heads', 'activation_fn', 'pooler_activation_fn',
              'post_ln', 'dict_name', 'only_polar', 'max_atoms', 'max_seq_len')
-WEIGHTS = {'masked_token_loss': .5, 'masked_coord_loss': 1.,
+CONTINUAL_WEIGHTS = {'masked_token_loss': .5, 'masked_coord_loss': 1.,
            'masked_dist_loss': 5., 'contrastive_loss': 10.,
            'x_norm_loss': .01, 'delta_pair_repr_norm_loss': .01}
+ORIGINAL_WEIGHTS = {**CONTINUAL_WEIGHTS, 'masked_token_loss': 1.,
+                    'masked_coord_loss': 5., 'masked_dist_loss': 10.}
 
 
 def sha(path):
@@ -96,7 +99,7 @@ def prepare_args(raw, cli, out, subset):
     args = namespace(raw)
     for k, v in {'batch_size': 448, 'batch_size_valid': 448, 'seed': 1,
                  'mode': 'train', 'contrastive_view_mode': 'independent',
-                 'fp16': True, **WEIGHTS}.items():
+                 'fp16': True, **CONTINUAL_WEIGHTS}.items():
         check_equal(args, k, v)
     # Preserve the actual production preprocessing and task (including a local
     # GBF fix if it is implemented in the registered Model B task).
@@ -244,7 +247,8 @@ def evaluate(label, path, common, subset, expected_n, out, torch, utils,
     if getattr(trainer, '_optimizer', None) is not None:
         raise RuntimeError('Unexpected optimizer initialization')
     result = {'model': label, 'checkpoint': str(path), 'checkpoint_updates': ck_updates,
-              'original_loss_weights': {k: getattr(original_args, k, None) for k in WEIGHTS},
+              'original_loss_weights': {k: getattr(original_args, k, None) for k in CONTINUAL_WEIGHTS},
+              'evaluation_loss_weights': {k: getattr(args, k) for k in CONTINUAL_WEIGHTS},
               'dictionary_verified_against_original_path': dict_verified,
               'molecules': total, 'batches': len(batches), **stats}
     write_json(out / f'{label}_batches.json', batches)
@@ -263,6 +267,8 @@ def main():
     ap.add_argument('--dataset', choices=DATASETS, default='lnpdb')
     ap.add_argument('--repo', type=Path, default=Path.cwd())
     ap.add_argument('--output', type=Path, default=ROOT / 'evaluation/pretrained')
+    ap.add_argument('--loss-protocol', choices=('original', 'continual'),
+                    default='original', help='Common scoring weights (default: General original)')
     ap.add_argument('--data', help='Override General data directory containing dict.txt')
     for label, default in CHECKPOINTS.items():
         ap.add_argument('--' + label.replace('_', '-'), type=Path, default=default)
@@ -291,6 +297,17 @@ def main():
     args, manifest = prepare_args(ref['args'], cli, out, subset)
     del ref
     gc.collect()
+    # Verify the historical General objective against the actual checkpoint.
+    general_ref = read_checkpoint(paths['general'], torch)
+    general_args = namespace(general_ref['args'])
+    for k, v in ORIGINAL_WEIGHTS.items():
+        check_equal(general_args, k, v)
+    del general_ref, general_args
+    gc.collect()
+    scoring = ORIGINAL_WEIGHTS if cli.loss_protocol == 'original' else CONTINUAL_WEIGHTS
+    for k, v in scoring.items():
+        setattr(args, k, v)
+    print('Evaluation loss protocol: ' + cli.loss_protocol + ' ' + json.dumps(scoring), flush=True)
     utils.import_user_module(args)
     write_json(out / 'evaluation_config.json', vars(args))
     write_json(out / 'evaluation_manifest.json', {
@@ -298,7 +315,8 @@ def main():
         'source_metadata': manifest, 'checkpoints': {k: str(v) for k,v in paths.items()},
         'dictionary_sha256': sha(Path(args.data) / args.dict_name),
         'torch_version': torch.__version__, 'gpu': torch.cuda.get_device_name(0),
-        'reference': 'Model B production checkpoint args; common continual loss weights',
+        'reference': 'Model B production preprocessing args; common scoring weights',
+        'loss_protocol': cli.loss_protocol, 'evaluation_loss_weights': scoring,
         'aggregation': 'native Uni-Core task.reduce_metrics; sample_size=1 per batch',
         'weights_updated': False, 'status': 'RUNNING'})
     rows, previous = [], None

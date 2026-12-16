@@ -167,7 +167,7 @@ slurm:
       job_name: heart-h200-continual
       cpus_per_task: 16
       mem: 200G
-      time: "2-00:00:00"
+      time: "7-00:00:00"
       gres: gpu:h200:1
       signal: "B:USR1@1800"
       ntasks: null              # the proven general H200 header uses --ntasks-per-node=1

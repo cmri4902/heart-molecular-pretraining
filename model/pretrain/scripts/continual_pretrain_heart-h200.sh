@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=200G
 #SBATCH --gres=gpu:h200:1
-#SBATCH --time=2-00:00:00
+#SBATCH --time=7-00:00:00
 #SBATCH --signal=B:USR1@1800
 #SBATCH --job-name=cmri-model-h200-continual
 #SBATCH --output=/project/yli4/ypan/runs/h200/slurm/%x-%j.out
